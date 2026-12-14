@@ -30,6 +30,7 @@ import {
   assertAdminWriteAllowed,
   assertDmlAllowed,
   assertExpectedOrg,
+  assertRecordScope,
 } from "./utils/writeGuard.js";
 import { MANAGE_DEBUG_LOGS, handleManageDebugLogs, ManageDebugLogsArgs } from "./tools/manageDebugLogs.js";
 
@@ -98,6 +99,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const guardArgs = args as Record<string, unknown>;
       assertDmlAllowed(String(guardArgs.objectName ?? ''), String(guardArgs.operation ?? ''));
       await assertExpectedOrg(conn);
+      await assertRecordScope(
+        conn,
+        String(guardArgs.objectName ?? ''),
+        String(guardArgs.operation ?? ''),
+        guardArgs.records
+      );
     } else if (ADMIN_WRITE_TOOLS.includes(name)) {
       assertAdminWriteAllowed(name);
       await assertExpectedOrg(conn);

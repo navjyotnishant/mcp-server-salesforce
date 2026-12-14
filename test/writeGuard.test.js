@@ -7,7 +7,7 @@ import { join } from 'node:path';
 const built = join(process.cwd(), 'dist', 'utils', 'writeGuard.js');
 const skip = existsSync(built) ? false : 'dist not built; run `npm run build` first';
 
-const ENV_KEYS = ['SFDC_ALLOWED_WRITES', 'SFDC_ALLOW_ADMIN_WRITES', 'SFDC_EXPECTED_ORG_ID'];
+const ENV_KEYS = ['SFDC_ALLOWED_WRITES', 'SFDC_ALLOW_ADMIN_WRITES', 'SFDC_EXPECTED_ORG_ID', 'SFDC_ACCOUNT_SCOPE'];
 
 // Runs fn with exactly the given guard env vars set, then restores the originals.
 async function withEnv(env, fn) {
@@ -155,4 +155,153 @@ test('org pin caches a match but does not reuse it for a different expected org'
 
     process.env.SFDC_EXPECTED_ORG_ID = '00De10000013wq5EAA';
     await assert.rejects(assertExpectedOrg(conn), /connected to org 00D5i00000DQioaEAD/);
+  }));
+
+// --- Account scope ---------------------------------------------------------
+
+const IN_A = '0015i00000vzkILAAY';   // in scope (18-char)
+const IN_B = '0015i00000w091j';      // in scope (15-char form of 0015i00000w091jAAA)
+const OUT = '0015i00000vzpwIAAQ';    // outside scope
+const SCOPE = { SFDC_ACCOUNT_SCOPE: `${IN_A}, 0015i00000w091jAAA` };
+const OPP_1 = '006fw00000f9CwnAAE';
+const OPP_2 = '006J30000035g2yIAA';
+
+// Fake connection whose query returns the given Id -> AccountId rows.
+function scopeConn(rows = {}) {
+  const conn = {
+    queries: [],
+    query: async (soql) => {
+      conn.queries.push(soql);
+      return { records: Object.entries(rows).map(([Id, AccountId]) => ({ Id, AccountId })) };
+    }
+  };
+  return conn;
+}
+
+test('account scope is skipped when SFDC_ACCOUNT_SCOPE is unset', { skip }, () =>
+  withEnv({}, async ({ assertRecordScope }) => {
+    const conn = scopeConn();
+    await assertRecordScope(conn, 'Opportunity', 'insert', [{ AccountId: OUT }]);
+    assert.equal(conn.queries.length, 0);
+  }));
+
+test('account scope ignores objects that are not account-scoped', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn();
+    await assertRecordScope(conn, 'Task', 'update', [{ Id: '00T000000000001AAA', WhatId: OUT }]);
+    assert.equal(conn.queries.length, 0);
+  }));
+
+test('invalid SFDC_ACCOUNT_SCOPE entries refuse every scoped write', { skip }, async () => {
+  // An Opportunity id, a non-id, and an attempted SOQL injection.
+  for (const bad of ['006fw00000f9CwnAAE', 'not-an-id', "001x' OR Id!='"]) {
+    await withEnv({ SFDC_ACCOUNT_SCOPE: bad }, async ({ assertRecordScope }) => {
+      await assert.rejects(
+        assertRecordScope(scopeConn(), 'Opportunity', 'insert', [{ AccountId: IN_A }]),
+        /Invalid SFDC_ACCOUNT_SCOPE entry/, bad
+      );
+    });
+  }
+});
+
+test('insert is allowed into an in-scope account, by 15- or 18-char id', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assertRecordScope(scopeConn(), 'Opportunity', 'insert', [{ Name: 'a', AccountId: IN_A }]);
+    await assertRecordScope(scopeConn(), 'opportunity', 'INSERT', [{ Name: 'b', AccountId: IN_B }]);
+  }));
+
+test('insert is refused outside scope, without an account, or by relationship', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const ins = (rec) => assertRecordScope(scopeConn(), 'Opportunity', 'insert', [rec]);
+    await assert.rejects(ins({ AccountId: OUT }), /outside SFDC_ACCOUNT_SCOPE/);
+    await assert.rejects(ins({ Name: 'no account' }), /account \(none\)/);
+    await assert.rejects(ins({ AccountId: null }), /outside SFDC_ACCOUNT_SCOPE/);
+    await assert.rejects(ins({ accountid: OUT }), /outside SFDC_ACCOUNT_SCOPE/);
+    await assert.rejects(ins({ AccountId: IN_A, accountid: OUT }), /more than once/);
+    await assert.rejects(ins({ AccountId: IN_A, Account: { Ext__c: 'x' } }), /by relationship/);
+  }));
+
+test('one bad record refuses the whole insert', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn(), 'Opportunity', 'insert', [{ AccountId: IN_A }, { AccountId: OUT }]),
+      /record 2 would create/
+    );
+  }));
+
+test('update is allowed when every record is currently in scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [OPP_1]: IN_A, [OPP_2]: '0015i00000w091jAAA' });
+    await assertRecordScope(conn, 'Opportunity', 'update', [{ Id: OPP_1, StageName: 'Engage' }, { Id: OPP_2 }]);
+    assert.equal(conn.queries.length, 1);
+    assert.equal(
+      conn.queries[0],
+      `SELECT Id, AccountId FROM Opportunity WHERE Id IN ('${OPP_1}','${OPP_2}')`
+    );
+  }));
+
+test('update is refused for a record currently outside scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [OPP_1]: IN_A, [OPP_2]: OUT });
+    await assert.rejects(
+      assertRecordScope(conn, 'Opportunity', 'update', [{ Id: OPP_1 }, { Id: OPP_2 }]),
+      new RegExp(`${OPP_2} belongs to account ${OUT}`)
+    );
+  }));
+
+test('update is refused when it would move a record out of scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [OPP_1]: IN_A });
+    await assert.rejects(
+      assertRecordScope(conn, 'Opportunity', 'update', [{ Id: OPP_1, AccountId: OUT }]),
+      /would move/
+    );
+    assert.equal(conn.queries.length, 0, 'payload check runs before the query');
+  }));
+
+test('update is refused for missing, invisible or malformed ids', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn({}), 'Opportunity', 'update', [{ Id: OPP_1 }]),
+      /not found or is not visible/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn({}), 'Opportunity', 'update', [{ Id: "x') OR Id != ('" }]),
+      /no valid Id/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn({}), 'Opportunity', 'update', [{ StageName: 'Engage' }]),
+      /no valid Id/
+    );
+  }));
+
+test('update is refused when the current account cannot be read', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = { query: async () => { throw new Error('INVALID_SESSION_ID'); } };
+    await assert.rejects(
+      assertRecordScope(conn, 'Opportunity', 'update', [{ Id: OPP_1 }]),
+      /could not read the current account/
+    );
+  }));
+
+test('delete checks the current account like update', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assertRecordScope(scopeConn({ [OPP_1]: IN_A }), 'Opportunity', 'delete', [{ Id: OPP_1 }]);
+    await assert.rejects(
+      assertRecordScope(scopeConn({ [OPP_1]: OUT }), 'Opportunity', 'delete', [{ Id: OPP_1 }]),
+      /outside SFDC_ACCOUNT_SCOPE/
+    );
+  }));
+
+test('upsert on a scoped object is refused while scope is set', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn(), 'Opportunity', 'upsert', [{ AccountId: IN_A }]),
+      /upsert on Opportunity is refused/
+    );
+  }));
+
+test('an empty record list is refused', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(assertRecordScope(scopeConn(), 'Opportunity', 'update', []), /at least one record/);
   }));
