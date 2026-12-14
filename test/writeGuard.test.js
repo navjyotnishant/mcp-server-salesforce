@@ -166,13 +166,19 @@ const SCOPE = { SFDC_ACCOUNT_SCOPE: `${IN_A}, 0015i00000w091jAAA` };
 const OPP_1 = '006fw00000f9CwnAAE';
 const OPP_2 = '006J30000035g2yIAA';
 
-// Fake connection whose query returns the given Id -> AccountId rows.
+// Fake connection. rows maps record Id -> AccountId; each query returns only
+// the rows whose ids it asks for, as Salesforce would.
 function scopeConn(rows = {}) {
   const conn = {
     queries: [],
     query: async (soql) => {
       conn.queries.push(soql);
-      return { records: Object.entries(rows).map(([Id, AccountId]) => ({ Id, AccountId })) };
+      const asked = [...soql.matchAll(/'([^']+)'/g)].map(m => m[1]);
+      return {
+        records: Object.entries(rows)
+          .filter(([Id]) => asked.includes(Id))
+          .map(([Id, AccountId]) => ({ Id, AccountId }))
+      };
     }
   };
   return conn;
@@ -188,7 +194,7 @@ test('account scope is skipped when SFDC_ACCOUNT_SCOPE is unset', { skip }, () =
 test('account scope ignores objects that are not account-scoped', { skip }, () =>
   withEnv(SCOPE, async ({ assertRecordScope }) => {
     const conn = scopeConn();
-    await assertRecordScope(conn, 'Task', 'update', [{ Id: '00T000000000001AAA', WhatId: OUT }]);
+    await assertRecordScope(conn, 'Event', 'update', [{ Id: '00U000000000001AAA', WhatId: OUT }]);
     assert.equal(conn.queries.length, 0);
   }));
 
@@ -218,7 +224,7 @@ test('insert is refused outside scope, without an account, or by relationship', 
     await assert.rejects(ins({ AccountId: null }), /outside SFDC_ACCOUNT_SCOPE/);
     await assert.rejects(ins({ accountid: OUT }), /outside SFDC_ACCOUNT_SCOPE/);
     await assert.rejects(ins({ AccountId: IN_A, accountid: OUT }), /more than once/);
-    await assert.rejects(ins({ AccountId: IN_A, Account: { Ext__c: 'x' } }), /by relationship/);
+    await assert.rejects(ins({ AccountId: IN_A, Account: { Ext__c: 'x' } }), /sets Opportunity.Account/);
   }));
 
 test('one bad record refuses the whole insert', { skip }, () =>
@@ -280,7 +286,7 @@ test('update is refused when the current account cannot be read', { skip }, () =
     const conn = { query: async () => { throw new Error('INVALID_SESSION_ID'); } };
     await assert.rejects(
       assertRecordScope(conn, 'Opportunity', 'update', [{ Id: OPP_1 }]),
-      /could not read the current account/
+      /could not read the account behind the Opportunity records/
     );
   }));
 
@@ -304,4 +310,151 @@ test('upsert on a scoped object is refused while scope is set', { skip }, () =>
 test('an empty record list is refused', { skip }, () =>
   withEnv(SCOPE, async ({ assertRecordScope }) => {
     await assert.rejects(assertRecordScope(scopeConn(), 'Opportunity', 'update', []), /at least one record/);
+  }));
+
+// --- Task scope ------------------------------------------------------------
+
+const TASK_1 = '00Tfw000018T3YbEAK';
+const CONTACT_IN = '0035i0000FD9360AQB';
+const CONTACT_OUT = '0035i0000FD9999AQB';
+const CONTACT_NO_ACCOUNT = '0035i0000FD9000AQB';
+const LEAD = '00Q5i000001abcdEAA';
+const CASE = '5005i000001abcdAAA';
+
+test('Task insert linked straight to an in-scope account needs no query', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn();
+    await assertRecordScope(conn, 'Task', 'insert', [{ Subject: 'a', WhatId: IN_A }]);
+    await assertRecordScope(conn, 'task', 'INSERT', [{ Subject: 'b', whatid: IN_B }]);
+    assert.equal(conn.queries.length, 0);
+  }));
+
+test('Task insert to an out-of-scope account is refused before any query', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn();
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'insert', [{ Subject: 'a', WhatId: OUT }]),
+      /would link a Task to account 0015i00000vzpwIAAQ, which is outside/
+    );
+    assert.equal(conn.queries.length, 0);
+  }));
+
+test('Task insert with no WhatId or WhoId is refused', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn(), 'Task', 'insert', [{ Subject: 'a' }]),
+      /no WhatId or WhoId/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn(), 'Task', 'insert', [{ Subject: 'a', WhatId: null, WhoId: '' }]),
+      /no WhatId or WhoId/
+    );
+  }));
+
+test('Task insert linked to an Opportunity is checked through its account', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [OPP_1]: IN_A, [OPP_2]: OUT });
+    await assertRecordScope(conn, 'Task', 'insert', [{ WhatId: OPP_1 }]);
+    assert.equal(conn.queries[0], `SELECT Id, AccountId FROM Opportunity WHERE Id IN ('${OPP_1}')`);
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'insert', [{ WhatId: OPP_2 }]),
+      /links Task.WhatId to Opportunity .* which belongs to account 0015i00000vzpwIAAQ/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn({}), 'Task', 'insert', [{ WhatId: OPP_1 }]),
+      /not found or is not visible/
+    );
+  }));
+
+test('Task insert linked to a Contact is checked through its account', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [CONTACT_IN]: IN_A, [CONTACT_OUT]: OUT, [CONTACT_NO_ACCOUNT]: null });
+    await assertRecordScope(conn, 'Task', 'insert', [{ WhoId: CONTACT_IN }]);
+    assert.equal(conn.queries[0], `SELECT Id, AccountId FROM Contact WHERE Id IN ('${CONTACT_IN}')`);
+    await assert.rejects(assertRecordScope(conn, 'Task', 'insert', [{ WhoId: CONTACT_OUT }]), /outside/);
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'insert', [{ WhoId: CONTACT_NO_ACCOUNT }]),
+      /belongs to account \(none\)/
+    );
+  }));
+
+test('Task insert is refused if either link is out of scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [CONTACT_OUT]: OUT });
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'insert', [{ WhatId: IN_A, WhoId: CONTACT_OUT }]),
+      /Task.WhoId to Contact/
+    );
+  }));
+
+test('Task links to Leads, Cases and other types are refused', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(assertRecordScope(scopeConn(), 'Task', 'insert', [{ WhoId: LEAD }]), /cannot check/);
+    await assert.rejects(assertRecordScope(scopeConn(), 'Task', 'insert', [{ WhatId: CASE }]), /cannot check/);
+    await assert.rejects(assertRecordScope(scopeConn(), 'Task', 'insert', [{ WhoId: IN_A }]), /cannot check/);
+    await assert.rejects(assertRecordScope(scopeConn(), 'Task', 'insert', [{ WhatId: CONTACT_IN }]), /cannot check/);
+    await assert.rejects(assertRecordScope(scopeConn(), 'Task', 'insert', [{ WhatId: "x' OR Id!='" }]), /invalid Task.WhatId/);
+  }));
+
+test('Task insert refuses AccountId, relationship keys and duplicate keys', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const ins = (rec) => assertRecordScope(scopeConn(), 'Task', 'insert', [rec]);
+    await assert.rejects(ins({ WhatId: IN_A, AccountId: IN_A }), /Salesforce derives it/);
+    await assert.rejects(ins({ WhatId: IN_A, What: { Name: 'x' } }), /Set WhatId or WhoId directly/);
+    await assert.rejects(ins({ WhatId: IN_A, Who: { Email: 'x' } }), /Set WhatId or WhoId directly/);
+    await assert.rejects(ins({ WhatId: IN_A, whatid: OUT }), /more than once/);
+  }));
+
+test('Task update is allowed when the Task is currently in scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [TASK_1]: IN_A });
+    await assertRecordScope(conn, 'Task', 'update', [{ Id: TASK_1, Status: 'To-do' }]);
+    assert.deepEqual(conn.queries, [`SELECT Id, AccountId FROM Task WHERE Id IN ('${TASK_1}')`]);
+  }));
+
+test('Task update is refused when the Task is outside scope, unlinked or missing', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn({ [TASK_1]: OUT }), 'Task', 'update', [{ Id: TASK_1, Status: 'To-do' }]),
+      /Task 00Tfw000018T3YbEAK belongs to account 0015i00000vzpwIAAQ/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn({ [TASK_1]: null }), 'Task', 'update', [{ Id: TASK_1, Status: 'To-do' }]),
+      /belongs to account \(none\)/
+    );
+    await assert.rejects(
+      assertRecordScope(scopeConn({}), 'Task', 'update', [{ Id: TASK_1, Status: 'To-do' }]),
+      /not found or is not visible/
+    );
+  }));
+
+test('Task update cannot clear or move its links out of scope', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    const conn = scopeConn({ [TASK_1]: IN_A });
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'update', [{ Id: TASK_1, WhatId: null }]),
+      /would clear Task.WhatId/
+    );
+    await assert.rejects(
+      assertRecordScope(conn, 'Task', 'update', [{ Id: TASK_1, WhatId: OUT }]),
+      /would link a Task to account/
+    );
+    assert.equal(conn.queries.length, 0, 'payload checks run before any query');
+  }));
+
+test('Task delete checks the current account', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assertRecordScope(scopeConn({ [TASK_1]: IN_A }), 'Task', 'delete', [{ Id: TASK_1 }]);
+    await assert.rejects(
+      assertRecordScope(scopeConn({ [TASK_1]: OUT }), 'Task', 'delete', [{ Id: TASK_1 }]),
+      /outside SFDC_ACCOUNT_SCOPE/
+    );
+  }));
+
+test('Task upsert is refused while scope is set', { skip }, () =>
+  withEnv(SCOPE, async ({ assertRecordScope }) => {
+    await assert.rejects(
+      assertRecordScope(scopeConn(), 'Task', 'upsert', [{ WhatId: IN_A }]),
+      /upsert on Task is refused/
+    );
   }));

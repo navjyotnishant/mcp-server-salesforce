@@ -15,23 +15,35 @@ Source: `src/utils/writeGuard.ts`. Wired into `src/index.ts` in two places: the 
 | `SFDC_ALLOWED_WRITES` | Comma-separated `Object:operation` pairs, e.g. `Task:insert`. Only these DML calls are allowed. Unset or empty refuses all DML. |
 | `SFDC_ALLOW_ADMIN_WRITES` | Must be exactly `true` to enable `execute_anonymous`, `write_apex`, `write_apex_trigger`, `manage_object`, `manage_field` and `manage_field_permissions`. Otherwise they are refused and not listed. These tools can bypass the object allowlist, which is why they are gated separately. |
 | `SFDC_EXPECTED_ORG_ID` | 15- or 18-character org id. Every write is refused unless the live connection reports this org. |
-| `SFDC_ACCOUNT_SCOPE` | Comma-separated Account ids. When set, writes to account-scoped objects (currently only `Opportunity`) must stay inside these accounts. See below. |
+| `SFDC_ACCOUNT_SCOPE` | Comma-separated Account ids. When set, writes to account-scoped objects (`Opportunity`, `Task`) must stay inside these accounts. See below. |
 
 `salesforce_manage_debug_logs` is not gated. It writes TraceFlag config, not business data.
 
 ## Account scope
 
-`SFDC_ALLOWED_WRITES` works per object, so `Opportunity:update` alone would reach every opportunity the connected user can edit, including other people's. `SFDC_ACCOUNT_SCOPE` narrows that to named accounts. For an account-scoped object:
+`SFDC_ALLOWED_WRITES` works per object, so `Opportunity:update` or `Task:update` alone would reach every record the connected user can edit, including other people's. `SFDC_ACCOUNT_SCOPE` narrows that to named accounts.
+
+**Opportunity**, through `AccountId`:
 
 - **insert:** every record must set `AccountId` to an in-scope account.
-- **update / delete:** every record's *current* account is read from Salesforce first and must be in scope. An update that sets `AccountId` must also set it to an in-scope account, so a record cannot be moved out.
+- **update / delete:** every record's *current* `AccountId` is read first and must be in scope. An update that sets `AccountId` must set it in scope, so a record cannot be moved out.
+- Setting the account through the `Account` relationship is refused; set `AccountId` directly.
+
+**Task**, through what it is linked to:
+
+- `WhatId` to an Account must be in scope; `WhatId` to an Opportunity, and `WhoId` to a Contact, are checked through that record's `AccountId`.
+- **insert:** needs at least one of `WhatId` / `WhoId`, and every link given must be in scope.
+- **update / delete:** the Task's current account (Salesforce's derived `Task.AccountId`) is read first and must be in scope. An update may not clear `WhatId` or `WhoId`, and any new link must be in scope.
+- Links to any other type (Leads, Cases, custom objects) are refused, as are setting `Task.AccountId` and the `What` / `Who` / `Account` relationships.
+
+For both:
+
 - **upsert:** refused, because the record it would change cannot be checked first.
-- Setting the account through the `Account` relationship (by external id) is refused; set `AccountId` directly.
 - One out-of-scope record refuses the whole call before anything is written.
 
 Ids match on their first 15 characters, so 15- and 18-character forms are interchangeable. Unset, there is no record-level scoping.
 
-Only objects listed in `ACCOUNT_SCOPED_OBJECTS` in `writeGuard.ts` are scoped. `Task` is not: a Task can point at an account, contact or opportunity, so scoping it needs a different lookup.
+Only objects listed in `ACCOUNT_SCOPED_OBJECTS` in `writeGuard.ts` are scoped. `Event` and every other object are not.
 
 ## Why the org pin exists
 

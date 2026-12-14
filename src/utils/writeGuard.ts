@@ -21,9 +21,10 @@
  *   SFDC_EXPECTED_ORG_ID    15- or 18-character org id. When set, every write
  *                           is refused unless the live connection reports it.
  *   SFDC_ACCOUNT_SCOPE      Comma-separated Account ids. When set, DML on an
- *                           account-scoped object (see ACCOUNT_SCOPED_OBJECTS)
- *                           is refused unless every record belongs to one of
- *                           these accounts, before and after the write.
+ *                           account-scoped object (Opportunity, Task; see
+ *                           ACCOUNT_SCOPED_OBJECTS) is refused unless every
+ *                           record is tied to one of these accounts, before
+ *                           and after the write.
  *                           Unset: no record-level scoping.
  */
 
@@ -172,31 +173,33 @@ export function resetOrgVerification(): void {
 
 // --- Record-level account scope --------------------------------------------
 //
-// The object allowlist cannot tell one Opportunity from another, so
-// Opportunity:update would reach every opportunity the user can edit,
-// including other people's. SFDC_ACCOUNT_SCOPE narrows writes on the objects
-// below to records whose account is in an explicit list.
+// The object allowlist cannot tell one record from another, so
+// Opportunity:update or Task:update would reach every record the user can
+// edit, including other people's. SFDC_ACCOUNT_SCOPE narrows writes on the
+// objects in ACCOUNT_SCOPED_OBJECTS to records tied to an explicit account list.
 //
-// Objects not listed here are not scoped by account. Add an entry to scope one.
+// - Opportunity: its AccountId.
+// - Task: the account behind WhatId (an Account, or an Opportunity's account)
+//   and behind WhoId (a Contact's account). Salesforce's derived Task.AccountId
+//   is used for the record's current account on update and delete.
+//
+// Every object name in a SOQL query comes from this file, never from caller
+// input, and every id is validated before it reaches a query.
 
 const SALESFORCE_ID = /^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$/;
-const ACCOUNT_KEY_PREFIX = '001';
+const PREFIX = { account: '001', contact: '003', opportunity: '006' } as const;
 
-interface AccountScopedObject {
-  /** Canonical API name, used in the SOQL query so caller input never reaches it. */
-  sobject: string;
-  /** Lookup field holding the account id. */
-  accountField: string;
-  /** Relationship name that could set the account by external id instead. */
-  accountRelationship: string;
-}
+/** Objects whose writes SFDC_ACCOUNT_SCOPE restricts. Others are not scoped. */
+export const ACCOUNT_SCOPED_OBJECTS: readonly string[] = ['Opportunity', 'Task'];
 
-export const ACCOUNT_SCOPED_OBJECTS: Readonly<Record<string, AccountScopedObject>> = {
-  opportunity: { sobject: 'Opportunity', accountField: 'AccountId', accountRelationship: 'Account' },
-};
+type QueryObject = 'Opportunity' | 'Contact' | 'Task';
 
 function idKey(id: string): string {
   return id.slice(0, 15);
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && SALESFORCE_ID.test(value);
 }
 
 function parseAccountScope(raw: string | undefined): Set<string> | null {
@@ -204,9 +207,9 @@ function parseAccountScope(raw: string | undefined): Set<string> | null {
   if (entries.length === 0) return null;
   const scope = new Set<string>();
   for (const id of entries) {
-    if (!SALESFORCE_ID.test(id) || !id.startsWith(ACCOUNT_KEY_PREFIX)) {
+    if (!isId(id) || !id.startsWith(PREFIX.account)) {
       throw new WriteBlockedError(
-        `Invalid SFDC_ACCOUNT_SCOPE entry "${id}". Expected a 15- or 18-character Account id starting with ${ACCOUNT_KEY_PREFIX}.`
+        `Invalid SFDC_ACCOUNT_SCOPE entry "${id}". Expected a 15- or 18-character Account id starting with ${PREFIX.account}.`
       );
     }
     scope.add(idKey(id));
@@ -220,11 +223,71 @@ function keysNamed(record: Record<string, unknown>, field: string): string[] {
   return Object.keys(record).filter(k => k.toLowerCase() === want);
 }
 
+/** The single key naming `field`, or undefined. Refuses when it is named twice. */
+function singleKey(record: Record<string, unknown>, field: string, n: number, sobject: string): string | undefined {
+  const keys = keysNamed(record, field);
+  if (keys.length > 1) {
+    throw new WriteBlockedError(
+      `Write blocked: record ${n} for ${sobject} names ${field} more than once (${keys.join(', ')}).`
+    );
+  }
+  return keys[0];
+}
+
+function refuseKeys(record: Record<string, unknown>, fields: string[], n: number, sobject: string, why: string): void {
+  for (const field of fields) {
+    if (keysNamed(record, field).length > 0) {
+      throw new WriteBlockedError(`Write blocked: record ${n} sets ${sobject}.${field}. ${why}`);
+    }
+  }
+}
+
+/** Reads AccountId for the given ids of one object. Missing ids are absent from the map. */
+async function accountsOf(conn: any, sobject: QueryObject, ids: string[]): Promise<Map<string, unknown>> {
+  if (ids.length === 0) return new Map();
+  for (const id of ids) {
+    if (!isId(id)) throw new WriteBlockedError(`Write blocked: "${id}" is not a valid Salesforce id.`);
+  }
+  const unique = [...new Set(ids)];
+  const soql = `SELECT Id, AccountId FROM ${sobject} WHERE Id IN (${unique.map(id => `'${id}'`).join(',')})`;
+  try {
+    const result = await conn.query(soql);
+    return new Map(
+      (result?.records ?? []).map((r: Record<string, unknown>) => [idKey(String(r.Id)), r.AccountId])
+    );
+  } catch (error) {
+    throw new WriteBlockedError(
+      `Write blocked: could not read the account behind the ${sobject} records, so SFDC_ACCOUNT_SCOPE ` +
+      `cannot be checked. Cause: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+class Scope {
+  constructor(readonly ids: Set<string>) {}
+
+  has(id: unknown): boolean {
+    return isId(id) && this.ids.has(idKey(id));
+  }
+
+  get allowed(): string {
+    return [...this.ids].join(', ');
+  }
+
+  /** `what` ends with "account"; the account id follows it. */
+  refuse(what: string, account: unknown): never {
+    throw new WriteBlockedError(
+      `Write blocked: ${what} ${String(account ?? '(none)')}, which is outside ` +
+      `SFDC_ACCOUNT_SCOPE. Allowed accounts: ${this.allowed}.`
+    );
+  }
+}
+
 /**
  * Refuses DML on an account-scoped object unless every record stays within
- * SFDC_ACCOUNT_SCOPE. Checks the account in the payload (where the write would
- * put the record) and, for update and delete, the account the record is in now.
- * All records are checked before any is written, so a call is refused whole.
+ * SFDC_ACCOUNT_SCOPE: both where the payload would put it and, for update and
+ * delete, where it is now. All records are checked before any is written, so a
+ * call is refused whole.
  */
 export async function assertRecordScope(
   conn: any,
@@ -232,16 +295,14 @@ export async function assertRecordScope(
   operation: string,
   records: unknown
 ): Promise<void> {
-  const scope = parseAccountScope(process.env.SFDC_ACCOUNT_SCOPE);
-  if (!scope) return;
+  const ids = parseAccountScope(process.env.SFDC_ACCOUNT_SCOPE);
+  if (!ids) return;
 
-  const scoped = ACCOUNT_SCOPED_OBJECTS[(objectName ?? '').trim().toLowerCase()];
-  if (!scoped) return;
+  const sobject = ACCOUNT_SCOPED_OBJECTS.find(o => o.toLowerCase() === (objectName ?? '').trim().toLowerCase());
+  if (!sobject) return;
 
   const op = (operation ?? '').trim().toLowerCase();
-  const { sobject, accountField, accountRelationship } = scoped;
-  const inScope = (id: unknown) => typeof id === 'string' && SALESFORCE_ID.test(id) && scope.has(idKey(id));
-  const allowed = [...scope].join(', ');
+  const scope = new Scope(ids);
 
   if (op === 'upsert') {
     throw new WriteBlockedError(
@@ -249,86 +310,135 @@ export async function assertRecordScope(
       'it would change cannot be checked before the write. Use insert or update.'
     );
   }
-
   if (!Array.isArray(records) || records.length === 0) {
     throw new WriteBlockedError(`Write blocked: ${op} on ${sobject} needs at least one record.`);
   }
-
-  // 1. Where the payload would put each record.
-  records.forEach((raw, i) => {
-    const n = i + 1;
+  const recs = records.map((raw, i) => {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new WriteBlockedError(`Write blocked: record ${n} for ${sobject} is not an object.`);
+      throw new WriteBlockedError(`Write blocked: record ${i + 1} for ${sobject} is not an object.`);
     }
-    const record = raw as Record<string, unknown>;
-
-    if (keysNamed(record, accountRelationship).length > 0) {
-      throw new WriteBlockedError(
-        `Write blocked: record ${n} sets ${sobject}.${accountRelationship} by relationship. ` +
-        `Set ${accountField} directly so the account can be checked.`
-      );
-    }
-
-    const accountKeys = keysNamed(record, accountField);
-    if (accountKeys.length > 1) {
-      throw new WriteBlockedError(
-        `Write blocked: record ${n} names ${accountField} more than once (${accountKeys.join(', ')}).`
-      );
-    }
-
-    if (op === 'insert') {
-      if (accountKeys.length === 0 || !inScope(record[accountKeys[0]])) {
-        throw new WriteBlockedError(
-          `Write blocked: record ${n} would create a ${sobject} on account ` +
-          `${accountKeys.length ? String(record[accountKeys[0]]) : '(none)'}, which is outside SFDC_ACCOUNT_SCOPE. ` +
-          `Allowed accounts: ${allowed}.`
-        );
-      }
-    } else if (accountKeys.length === 1 && !inScope(record[accountKeys[0]])) {
-      throw new WriteBlockedError(
-        `Write blocked: record ${n} would move a ${sobject} to account ${String(record[accountKeys[0]])}, ` +
-        `which is outside SFDC_ACCOUNT_SCOPE. Allowed accounts: ${allowed}.`
-      );
-    }
+    return raw as Record<string, unknown>;
   });
 
-  if (op !== 'update' && op !== 'delete') return;
-
-  // 2. Where each existing record is now.
-  const ids = records.map((raw, i) => {
-    const id = (raw as Record<string, unknown>).Id;
-    if (typeof id !== 'string' || !SALESFORCE_ID.test(id)) {
-      throw new WriteBlockedError(`Write blocked: record ${i + 1} for ${op} has no valid Id.`);
-    }
-    return id;
-  });
-
-  const soql =
-    `SELECT Id, ${accountField} FROM ${sobject} WHERE Id IN (${ids.map(id => `'${id}'`).join(',')})`;
-
-  let found: Map<string, unknown>;
-  try {
-    const result = await conn.query(soql);
-    found = new Map(
-      (result?.records ?? []).map((r: Record<string, unknown>) => [idKey(String(r.Id)), r[accountField]])
-    );
-  } catch (error) {
-    throw new WriteBlockedError(
-      `Write blocked: could not read the current account of the ${sobject} records, ` +
-      `so SFDC_ACCOUNT_SCOPE cannot be checked. Cause: ${error instanceof Error ? error.message : String(error)}`
-    );
+  if (sobject === 'Opportunity') {
+    await scopeOpportunity(conn, scope, op, recs);
+  } else {
+    await scopeTask(conn, scope, op, recs);
   }
+}
 
+/** Ids of existing records for update and delete. */
+function existingIds(recs: Record<string, unknown>[], op: string): string[] {
+  return recs.map((r, i) => {
+    if (!isId(r.Id)) throw new WriteBlockedError(`Write blocked: record ${i + 1} for ${op} has no valid Id.`);
+    return r.Id;
+  });
+}
+
+/** Refuses any record whose current account is missing or outside scope. */
+async function assertCurrentInScope(
+  conn: any, scope: Scope, sobject: QueryObject, ids: string[]
+): Promise<void> {
+  const current = await accountsOf(conn, sobject, ids);
   for (const id of ids) {
-    if (!found.has(idKey(id))) {
+    if (!current.has(idKey(id))) {
       throw new WriteBlockedError(`Write blocked: ${sobject} ${id} was not found or is not visible.`);
     }
-    const current = found.get(idKey(id));
-    if (!inScope(current)) {
+    const account = current.get(idKey(id));
+    if (!scope.has(account)) scope.refuse(`${sobject} ${id} belongs to account`, account);
+  }
+}
+
+async function scopeOpportunity(conn: any, scope: Scope, op: string, recs: Record<string, unknown>[]): Promise<void> {
+  recs.forEach((r, i) => {
+    const n = i + 1;
+    refuseKeys(r, ['Account'], n, 'Opportunity', 'Set AccountId directly so the account can be checked.');
+    const key = singleKey(r, 'AccountId', n, 'Opportunity');
+    if (op === 'insert') {
+      if (!key || !scope.has(r[key])) {
+        scope.refuse(`record ${n} would create an Opportunity on account`, key ? r[key] : undefined);
+      }
+    } else if (key && !scope.has(r[key])) {
+      scope.refuse(`record ${n} would move an Opportunity to account`, r[key]);
+    }
+  });
+
+  if (op === 'update' || op === 'delete') {
+    await assertCurrentInScope(conn, scope, 'Opportunity', existingIds(recs, op));
+  }
+}
+
+interface TaskLink { n: number; field: 'WhatId' | 'WhoId'; id: string; }
+
+async function scopeTask(conn: any, scope: Scope, op: string, recs: Record<string, unknown>[]): Promise<void> {
+  const accountLinks: TaskLink[] = [];
+  const opportunityLinks: TaskLink[] = [];
+  const contactLinks: TaskLink[] = [];
+
+  // 1. Shape of each payload: which records it links to. No queries yet.
+  recs.forEach((r, i) => {
+    const n = i + 1;
+    refuseKeys(r, ['What', 'Who', 'Account'], n, 'Task', 'Set WhatId or WhoId directly so the account can be checked.');
+    refuseKeys(r, ['AccountId'], n, 'Task', 'Salesforce derives it from WhatId and WhoId; set those instead.');
+
+    let linked = 0;
+    for (const field of ['WhatId', 'WhoId'] as const) {
+      const key = singleKey(r, field, n, 'Task');
+      if (!key) continue;
+      const value = r[key];
+      if (value === null || value === undefined || value === '') {
+        if (op === 'insert') continue;
+        throw new WriteBlockedError(
+          `Write blocked: record ${n} would clear Task.${field}, which could leave it outside SFDC_ACCOUNT_SCOPE.`
+        );
+      }
+      if (!isId(value)) {
+        throw new WriteBlockedError(`Write blocked: record ${n} has an invalid Task.${field} "${String(value)}".`);
+      }
+      const link: TaskLink = { n, field, id: value };
+      if (field === 'WhatId' && value.startsWith(PREFIX.account)) {
+        if (!scope.has(value)) scope.refuse(`record ${n} would link a Task to account`, value);
+        accountLinks.push(link);
+      } else if (field === 'WhatId' && value.startsWith(PREFIX.opportunity)) {
+        opportunityLinks.push(link);
+      } else if (field === 'WhoId' && value.startsWith(PREFIX.contact)) {
+        contactLinks.push(link);
+      } else {
+        throw new WriteBlockedError(
+          `Write blocked: record ${n} links Task.${field} to ${value}, a record type that SFDC_ACCOUNT_SCOPE ` +
+          `cannot check. Allowed: WhatId to an Account or Opportunity, WhoId to a Contact.`
+        );
+      }
+      linked++;
+    }
+
+    if (op === 'insert' && linked === 0) {
       throw new WriteBlockedError(
-        `Write blocked: ${sobject} ${id} belongs to account ${String(current ?? '(none)')}, ` +
-        `which is outside SFDC_ACCOUNT_SCOPE. Allowed accounts: ${allowed}.`
+        `Write blocked: record ${n} would create a Task with no WhatId or WhoId, so it is tied to no account ` +
+        'in SFDC_ACCOUNT_SCOPE.'
       );
     }
+  });
+
+  // 2. Resolve opportunity and contact links to their accounts.
+  for (const [sobject, links] of [['Opportunity', opportunityLinks], ['Contact', contactLinks]] as const) {
+    if (links.length === 0) continue;
+    const accounts = await accountsOf(conn, sobject, links.map(l => l.id));
+    for (const link of links) {
+      if (!accounts.has(idKey(link.id))) {
+        throw new WriteBlockedError(
+          `Write blocked: record ${link.n} links Task.${link.field} to ${sobject} ${link.id}, which was not found or is not visible.`
+        );
+      }
+      const account = accounts.get(idKey(link.id));
+      if (!scope.has(account)) {
+        scope.refuse(`record ${link.n} links Task.${link.field} to ${sobject} ${link.id}, which belongs to account`, account);
+      }
+    }
+  }
+
+  // 3. Where each existing Task is now.
+  if (op === 'update' || op === 'delete') {
+    await assertCurrentInScope(conn, scope, 'Task', existingIds(recs, op));
   }
 }
